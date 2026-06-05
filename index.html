@@ -154,6 +154,14 @@
             border-color: var(--primary);
         }
 
+        .sync-status {
+            text-align: center;
+            font-size: 0.75rem;
+            color: var(--text-light);
+            min-height: 1.2rem;
+            transition: opacity 0.3s;
+        }
+
         .record-list {
             display: flex;
             flex-direction: column;
@@ -300,6 +308,9 @@
             <button class="btn-submit" id="submitBtn">➕ 匿名送出</button>
         </div>
 
+        <!-- sync status -->
+        <div class="sync-status" id="syncStatus"></div>
+
         <!-- filter: status -->
         <div class="filter-bar" id="statusFilterBar">
             <button class="filter-btn active" data-status="全部">全部</button>
@@ -322,7 +333,8 @@
 
     <script>
         (() => {
-            // ==================== 常數 ====================
+            // ==================== 設定 ====================
+            const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxLYTqGpMatv5xAxFU26QG_6HxXrhInRbzBZPUGnLtA74nlHUy91R03hFEZJnri8AuzeA/exec";
             const STORAGE_KEY = 'records';
 
             // ==================== DOM refs ====================
@@ -332,25 +344,111 @@
             const recordListEl = document.getElementById('recordList');
             const statusFilterBar = document.getElementById('statusFilterBar');
             const categoryFilterBar = document.getElementById('categoryFilterBar');
+            const syncStatusEl = document.getElementById('syncStatus');
 
             // ==================== 狀態 ====================
             let statusFilter = '全部';
             let categoryFilter = '全部';
 
-            // ==================== Core Functions ====================
+            // ==================== Sheet Sync Functions ====================
+
+            /**
+             * syncToSheet(payload)
+             * 用 fetch POST 到 APPS_SCRIPT_URL
+             */
+            async function syncToSheet(payload) {
+                try {
+                    const response = await fetch(APPS_SCRIPT_URL, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'text/plain' },
+                        body: JSON.stringify(payload)
+                    });
+                    const data = await response.json();
+                    if (data.ok) {
+                        updateSyncStatus('✅ 已同步到 Sheet');
+                    } else {
+                        console.warn('Sheet sync error:', data.error);
+                        updateSyncStatus('⚠️ Sheet 同步失敗，資料已存本地');
+                    }
+                    return data;
+                } catch (err) {
+                    console.warn('Sheet sync fetch error:', err.message);
+                    updateSyncStatus('⚠️ 無法連線 Sheet，資料已存本地');
+                    return { ok: false, error: err.message };
+                }
+            }
+
+            /**
+             * fetchRecordsFromSheet()
+             * 用 GET fetch(APPS_SCRIPT_URL) 讀取 data.records
+             */
+            async function fetchRecordsFromSheet() {
+                try {
+                    const response = await fetch(APPS_SCRIPT_URL);
+                    const data = await response.json();
+                    if (data.ok && Array.isArray(data.records)) {
+                        updateSyncStatus('✅ 已從 Sheet 載入資料');
+                        return data.records.map(normalizeRecord);
+                    } else {
+                        console.warn('Sheet GET error:', data.error);
+                        return null;
+                    }
+                } catch (err) {
+                    console.warn('Sheet GET fetch error:', err.message);
+                    return null;
+                }
+            }
+
+            /**
+             * normalizeRecord(record)
+             * 把 Sheet 回傳的 record 標準化，確保型別正確
+             */
+            function normalizeRecord(record) {
+                return {
+                    id: String(record.id || ''),
+                    createdAt: String(record.createdAt || ''),
+                    status: String(record.status || 'active'),
+                    content: String(record.content || ''),
+                    category: String(record.category || '其他'),
+                    likes: Number(record.likes) || 0,
+                };
+            }
+
+            /**
+             * updateSyncStatus(message)
+             * 更新畫面同步狀態文字，3 秒後自動清除
+             */
+            function updateSyncStatus(message) {
+                if (syncStatusEl) {
+                    syncStatusEl.textContent = message;
+                    clearTimeout(syncStatusEl._timeout);
+                    syncStatusEl._timeout = setTimeout(() => {
+                        syncStatusEl.textContent = '';
+                    }, 3000);
+                }
+            }
+
+            // ==================== localStorage Functions ====================
 
             /**
              * loadData()
-             * 從 localStorage 讀取 records array；沒有資料就回傳 []
+             * 優先從 Google Sheet 讀資料；如果失敗，才 fallback 到 localStorage
              */
-            function loadData() {
+            async function loadData() {
+                const sheetRecords = await fetchRecordsFromSheet();
+                if (sheetRecords !== null) {
+                    persistData(sheetRecords);
+                    return sheetRecords;
+                }
+
+                updateSyncStatus('📦 離線模式，使用本地資料');
                 try {
                     const raw = localStorage.getItem(STORAGE_KEY);
                     if (!raw) return [];
                     const parsed = JSON.parse(raw);
                     return Array.isArray(parsed) ? parsed : [];
                 } catch (e) {
-                    console.warn('loadData 失敗', e);
+                    console.warn('loadData localStorage 失敗', e);
                     return [];
                 }
             }
@@ -361,6 +459,21 @@
              */
             function persistData(records) {
                 localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
+            }
+
+            /**
+             * loadDataSync()
+             * 只從 localStorage 讀取（同步版本，供內部使用）
+             */
+            function loadDataSync() {
+                try {
+                    const raw = localStorage.getItem(STORAGE_KEY);
+                    if (!raw) return [];
+                    const parsed = JSON.parse(raw);
+                    return Array.isArray(parsed) ? parsed : [];
+                } catch (e) {
+                    return [];
+                }
             }
 
             /**
@@ -380,24 +493,29 @@
 
             /**
              * saveData(record)
-             * 只負責新增一筆 record 到 records array，然後寫入 localStorage
+             * 新增一筆 record 到 localStorage，再 syncToSheet
              */
-            function saveData(record) {
-                const records = loadData();
+            async function saveData(record) {
+                const records = loadDataSync();
                 records.unshift(record);
                 persistData(records);
+
+                await syncToSheet({ action: 'create', record: record });
+                return record;
             }
 
             /**
              * updateRecord(id, changes)
-             * 只負責更新一筆 record，然後寫入 localStorage
+             * 更新一筆 record，寫入 localStorage，再 syncToSheet
              */
-            function updateRecord(id, changes) {
-                const records = loadData();
+            async function updateRecord(id, changes) {
+                const records = loadDataSync();
                 const idx = records.findIndex(r => r.id === id);
                 if (idx === -1) return false;
                 records[idx] = { ...records[idx], ...changes };
                 persistData(records);
+
+                await syncToSheet({ action: 'update', id: id, changes: changes });
                 return true;
             }
 
@@ -408,7 +526,7 @@
 
             // ==================== 過濾邏輯 ====================
             function getFilteredRecords() {
-                const all = loadData();
+                const all = loadDataSync();
                 return all.filter(r => {
                     if (statusFilter !== '全部' && r.status !== statusFilter) return false;
                     if (categoryFilter !== '全部' && r.category !== categoryFilter) return false;
@@ -474,7 +592,7 @@
             }
 
             // ==================== 事件處理 ====================
-            function handleSubmit() {
+            async function handleSubmit() {
                 const content = contentInput.value.trim();
                 if (!content) {
                     alert('請填寫吐槽內容！');
@@ -483,7 +601,8 @@
                 }
                 const category = categorySelect.value;
                 const record = createRecord({ content, category });
-                saveData(record);
+
+                await saveData(record);
 
                 contentInput.value = '';
                 categorySelect.value = '學校';
@@ -491,7 +610,7 @@
                 renderList();
             }
 
-            function handleRecordClick(e) {
+            async function handleRecordClick(e) {
                 const btn = e.target.closest('button');
                 if (!btn) return;
                 const action = btn.dataset.action;
@@ -499,18 +618,19 @@
                 if (!id || !action) return;
 
                 if (action === 'like') {
-                    const records = loadData();
+                    const records = loadDataSync();
                     const target = records.find(r => r.id === id);
                     if (target) {
-                        updateRecord(id, { likes: (target.likes ?? 0) + 1 });
+                        const newLikes = (target.likes ?? 0) + 1;
+                        await updateRecord(id, { likes: newLikes });
                         renderList();
                     }
                 } else if (action === 'toggle') {
-                    const records = loadData();
+                    const records = loadDataSync();
                     const target = records.find(r => r.id === id);
                     if (target) {
                         const newStatus = target.status === 'active' ? 'done' : 'active';
-                        updateRecord(id, { status: newStatus });
+                        await updateRecord(id, { status: newStatus });
                         renderList();
                     }
                 }
@@ -542,7 +662,7 @@
             }
 
             // ==================== 初始化 ====================
-            function init() {
+            async function init() {
                 submitBtn.addEventListener('click', handleSubmit);
                 contentInput.addEventListener('keydown', (e) => {
                     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -555,6 +675,10 @@
                 categoryFilterBar.addEventListener('click', handleCategoryFilter);
 
                 updateFilterUI();
+
+                updateSyncStatus('🔄 正在從 Sheet 載入資料...');
+                await loadData();
+
                 renderList();
             }
 
